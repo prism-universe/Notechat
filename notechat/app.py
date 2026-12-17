@@ -13,6 +13,32 @@ from cryptography.fernet import Fernet
 
 PORT = 54321
 BROADCAST_IP = "255.255.255.255"
+STORAGE_ROOT = Path.home() / ".notechat" / "rooms"
+MAX_HISTORY_LOAD = 50
+
+COMMANDS = [
+    "/name",
+    "/n",
+    "/secret",
+    "/join",
+    "/r",
+    "/j",
+    "/who",
+    "/w",
+    "/online",
+    "/history",
+    "/h",
+    "/share",
+    "/s",
+    "/me",
+    "/clear",
+    "/c",
+    "/purge",
+    "/panic",
+    "/p",
+    "/help",
+    "/?",
+]
 
 BLUEJ_SAMPLE = """import java.util.Scanner;
 
@@ -56,6 +82,8 @@ class NoteChat:
         self.root.geometry("740x500")
         self.root.configure(bg="#f3f3f3")
 
+        STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
+
         self.state_lock = threading.Lock()
         self.username = os.getenv("USERNAME") or os.getenv("USER") or "Student"
         self.room_secret = "lobby"
@@ -67,16 +95,22 @@ class NoteChat:
 
         self.panic_mode = False
         self.unread_in_panic = False
-        self.saved_chat_lines: list[tuple[str, str]] = []
+        self.saved_chat_lines: list[tuple[str, str, str]] = []
         self.input_history: list[str] = []
         self.history_idx: int | None = None
+
+        self._tab_matches: list[str] = []
+        self._tab_idx: int = 0
+        self._tab_prefix: str = ""
 
         self._build_menus()
         self._build_ui()
         self._bind_events()
 
-        self._print_system("Commands: /name <nick> | /secret <code> | /who | /share <path> | /clear | /help")
-        self._print_system("Tip: Up/Down for history | [Esc] toggles BlueJ editor")
+        self._print_system("Room/ID: /name (/n), /secret (/r, /j), /who (/w)")
+        self._print_system("View/Log: /history (/h [n]), /clear (/c), /purge, /me <text>")
+        self._print_system("LAN/Stealth: /share (/s <path>), /panic (/p), [Esc] | Tab: autocomplete")
+        self._load_room_history(self.room_secret, limit=MAX_HISTORY_LOAD)
         self._update_status_bar()
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -107,7 +141,6 @@ class NoteChat:
         self.root.config(menu=self.notepad_menu)
 
     def _build_ui(self):
-        # Top subtle status strip
         self.status_bar = tk.Frame(self.root, bg="#eaeaea", height=24)
         self.status_bar.pack(fill=tk.X, side=tk.TOP)
         self.status_bar.pack_propagate(False)
@@ -132,7 +165,6 @@ class NoteChat:
         )
         self.status_right.pack(side=tk.RIGHT, padx=10)
 
-        # Fake BlueJ toolbar (hidden unless in panic mode)
         self.bluej_bar = tk.Frame(self.root, bg="#e1e1e1", bd=1, relief=tk.RAISED)
         for btn_text in ("Compile", "Undo", "Cut", "Copy", "Paste", "Find...", "Close"):
             tk.Button(
@@ -154,7 +186,6 @@ class NoteChat:
         )
         self.bluej_compile_label.pack(side=tk.RIGHT, padx=8)
 
-        # Bottom dedicated input bar
         self.input_frame = tk.Frame(self.root, bg="#f3f3f3", padx=6, pady=5)
         self.input_frame.pack(fill=tk.X, side=tk.BOTTOM)
 
@@ -179,7 +210,6 @@ class NoteChat:
         self.entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=3)
         self.entry.focus_set()
 
-        # Read-only message area
         self.text_area = scrolledtext.ScrolledText(
             self.root,
             wrap=tk.WORD,
@@ -205,11 +235,115 @@ class NoteChat:
         self.entry.bind("<Return>", self.on_enter)
         self.entry.bind("<Up>", self.on_history_up)
         self.entry.bind("<Down>", self.on_history_down)
+        self.entry.bind("<Tab>", self.on_tab_complete)
+        self.entry.bind("<Key>", self._reset_tab_state)
         self.root.bind("<Escape>", self.toggle_panic)
+
+    def _reset_tab_state(self, event=None):
+        if event and event.keysym != "Tab":
+            self._tab_matches = []
+            self._tab_idx = 0
+            self._tab_prefix = ""
+
+    def on_tab_complete(self, event):
+        if self.panic_mode:
+            return "break"
+
+        current = self.entry.get()
+        if not current.startswith("/") or " " in current:
+            return "break"
+
+        if not self._tab_matches or current != self._tab_matches[(self._tab_idx - 1) % len(self._tab_matches)]:
+            prefix = current.lower()
+            matches = [c for c in COMMANDS if c.startswith(prefix)]
+            if not matches:
+                return "break"
+            self._tab_prefix = prefix
+            self._tab_matches = matches
+            self._tab_idx = 0
+
+        choice = self._tab_matches[self._tab_idx]
+        self._tab_idx = (self._tab_idx + 1) % len(self._tab_matches)
+
+        self.entry.delete(0, tk.END)
+        self.entry.insert(0, choice + " ")
+        self.entry.icursor(tk.END)
+        return "break"
 
     def _peer_tag(self, username: str) -> str:
         digest = hashlib.md5(username.encode("utf-8")).hexdigest()
         return f"peer_{int(digest[:8], 16) % len(PEER_PALETTE)}"
+
+    def _room_history_path(self, secret: str) -> Path:
+        room_hash = hashlib.sha256(secret.encode("utf-8")).hexdigest()[:16]
+        return STORAGE_ROOT / f"{room_hash}.jsonl"
+
+    def _persist_message(self, secret: str, pkt_id: str, sender: str, body: str, ts_str: str):
+        path = self._room_history_path(secret)
+        record = json.dumps({
+            "id": pkt_id,
+            "ts": ts_str,
+            "u": sender,
+            "m": body,
+        })
+        with self.state_lock:
+            try:
+                STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
+                with path.open("a", encoding="utf-8") as f:
+                    f.write(record + "\n")
+            except Exception:
+                pass
+
+    def _load_room_history(self, secret: str, limit: int = MAX_HISTORY_LOAD):
+        path = self._room_history_path(secret)
+        if not path.exists():
+            return
+
+        with self.state_lock:
+            current_user = self.username
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except Exception:
+                return
+
+        recent = lines[-limit:] if limit > 0 else lines
+        loaded_count = 0
+
+        for raw in recent:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                item = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(item, dict):
+                continue
+
+            pkt_id = item.get("id")
+            sender = str(item.get("u") or "Unknown")
+            body = str(item.get("m") or "")
+            ts_str = str(item.get("ts") or time.strftime("%H:%M"))
+
+            with self.state_lock:
+                if isinstance(pkt_id, str):
+                    self.seen_ids.add(pkt_id)
+
+            tag = "self_user" if sender == current_user else self._peer_tag(sender)
+            self._append_rendered(tag, f"{sender}: {body}", ts_str=ts_str)
+            loaded_count += 1
+
+        if loaded_count:
+            self._print_system(f"Loaded {loaded_count} stored message(s) for this room.")
+
+    def _purge_room_history(self, secret: str):
+        path = self._room_history_path(secret)
+        with self.state_lock:
+            try:
+                if path.exists():
+                    path.unlink()
+            except Exception:
+                pass
 
     def _get_cipher_for_secret(self, secret: str) -> Fernet:
         digest = hashlib.sha256(secret.encode("utf-8")).digest()
@@ -232,13 +366,13 @@ class NoteChat:
         except Exception:
             return None
 
-    def _append_rendered(self, tag: str, text: str):
+    def _append_rendered(self, tag: str, text: str, ts_str: str | None = None):
+        ts = ts_str or time.strftime("%H:%M")
         self.text_area.config(state=tk.NORMAL)
-        ts = time.strftime("%H:%M")
         self.text_area.insert(tk.END, f"[{ts}] ", "ts")
         if tag == "sys":
             self.text_area.insert(tk.END, f"{text}\n", "sys")
-        elif ":" in text and tag != "sys":
+        elif ":" in text:
             sender, body = text.split(":", 1)
             self.text_area.insert(tk.END, sender, tag)
             self.text_area.insert(tk.END, f":{body}\n", "msg_body")
@@ -248,21 +382,23 @@ class NoteChat:
         self.text_area.see(tk.END)
 
     def _print_system(self, line: str):
+        ts = time.strftime("%H:%M")
         if self.panic_mode:
-            self.saved_chat_lines.append(("sys", line))
+            self.saved_chat_lines.append(("sys", line, ts))
             return
-        self._append_rendered("sys", line)
+        self._append_rendered("sys", line, ts_str=ts)
 
-    def _print_message(self, sender: str, body: str, is_self: bool):
+    def _print_message(self, sender: str, body: str, is_self: bool, ts_str: str | None = None):
+        ts = ts_str or time.strftime("%H:%M")
         tag = "self_user" if is_self else self._peer_tag(sender)
         formatted = f"{sender}: {body}"
         if self.panic_mode:
-            self.saved_chat_lines.append((tag, formatted))
+            self.saved_chat_lines.append((tag, formatted, ts))
             if not is_self:
                 self.unread_in_panic = True
                 self.bluej_compile_label.config(text="Class compiled - no syntax errors.")
             return
-        self._append_rendered(tag, formatted)
+        self._append_rendered(tag, formatted, ts_str=ts)
 
     def clear_chat(self):
         if self.panic_mode:
@@ -296,8 +432,8 @@ class NoteChat:
 
             self.text_area.config(state=tk.NORMAL, font=("Consolas", 10), bg="#ffffff", fg="#141414")
             self.text_area.delete("1.0", tk.END)
-            for tag, text in self.saved_chat_lines:
-                self._append_rendered(tag, text)
+            for tag, text, ts in self.saved_chat_lines:
+                self._append_rendered(tag, text, ts_str=ts)
             self.saved_chat_lines.clear()
             self.text_area.config(state=tk.DISABLED)
             self.entry.focus_set()
@@ -373,65 +509,71 @@ class NoteChat:
             self.peers[sender] = time.time()
 
         if kind == "msg":
-            self.root.after(0, self._print_message, sender, body, sender == current_user)
+            ts_str = time.strftime("%H:%M")
+            self._persist_message(secret, pkt_id, sender, body, ts_str)
+            self.root.after(0, self._print_message, sender, body, sender == current_user, ts_str)
         self.root.after(0, self._update_status_bar)
 
-    def on_enter(self, event):
-        if self.panic_mode:
-            return "break"
+    def _dispatch_command(self, raw: str) -> bool:
+        if not raw.startswith("/"):
+            return False
 
-        msg = self.entry.get().strip()
-        self.entry.delete(0, tk.END)
-        self.history_idx = None
+        parts = raw[1:].strip().split(maxsplit=1)
+        cmd = parts[0].lower() if parts else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
 
-        if not msg:
-            return "break"
-
-        self.input_history.append(msg)
-        if len(self.input_history) > 100:
-            self.input_history.pop(0)
-
-        if msg.startswith("/name "):
-            new_name = msg.split(" ", 1)[1].strip()
-            if not new_name:
-                self._print_system("Usage: /name <nick>")
-                return "break"
+        if cmd in ("name", "n"):
+            if not arg:
+                self._print_system("Usage: /name <nick>  (alias: /n)")
+                return True
             with self.state_lock:
-                self.username = new_name
-                self.peers[new_name] = time.time()
-            self._print_system(f"Name set to: {new_name}")
+                self.username = arg
+                self.peers[arg] = time.time()
+            self._print_system(f"Identity -> {arg}")
             self._send_packet("ping")
             self._update_status_bar()
+            return True
 
-        elif msg.startswith("/secret ") or msg.startswith("/join "):
-            new_secret = msg.split(" ", 1)[1].strip()
-            if not new_secret:
-                self._print_system("Usage: /secret <code>")
-                return "break"
+        if cmd in ("secret", "join", "r", "j"):
+            if not arg:
+                self._print_system("Usage: /secret <code>  (aliases: /join, /r, /j)")
+                return True
             with self.state_lock:
-                self.room_secret = new_secret
+                self.room_secret = arg
                 self.seen_ids.clear()
                 self.peers.clear()
                 self.peers[self.username] = time.time()
             self.clear_chat()
-            label = "JOINT (lobby)" if new_secret == "lobby" else "PRIVATE ROOM"
-            self._print_system(f"Switched to {label}")
+            label = "JOINT (lobby)" if arg == "lobby" else "PRIVATE ROOM"
+            self._print_system(f"Room -> {label}")
+            self._load_room_history(arg, limit=MAX_HISTORY_LOAD)
             self._send_packet("ping")
             self._update_status_bar()
+            return True
 
-        elif msg == "/who":
+        if cmd in ("who", "w", "online"):
             now = time.time()
             with self.state_lock:
                 self.peers[self.username] = now
                 active = sorted([u for u, ts in self.peers.items() if now - ts < 15])
-            self._print_system(f"Online ({len(active)}): {', '.join(active)}")
+            self._print_system(f"Active ({len(active)}): {', '.join(active)}")
+            return True
 
-        elif msg.startswith("/share "):
-            raw_path = msg.split(" ", 1)[1].strip()
-            if not raw_path:
-                self._print_system("Usage: /share <folder_path>")
-                return "break"
-            folder = Path(raw_path)
+        if cmd in ("history", "h"):
+            limit = MAX_HISTORY_LOAD
+            if arg.isdigit():
+                limit = max(1, min(500, int(arg)))
+            self.clear_chat()
+            with self.state_lock:
+                secret = self.room_secret
+            self._load_room_history(secret, limit=limit)
+            return True
+
+        if cmd in ("share", "s"):
+            if not arg:
+                self._print_system("Usage: /share <folder_path>  (alias: /s)")
+                return True
+            folder = Path(arg)
             try:
                 folder.mkdir(parents=True, exist_ok=True)
                 target = folder / ".sys_cache.dat"
@@ -440,19 +582,64 @@ class NoteChat:
                     self.share_file = target
                     self.share_label = f"UDP+Share ({folder.name or folder})"
                     self.last_file_pos = size
-                self._print_system(f"Shared-folder relay active: {folder}")
+                self._print_system(f"Relay -> {folder}")
                 self._send_packet("ping")
                 self._update_status_bar()
             except Exception as e:
-                self._print_system(f"Could not open shared folder: {e}")
+                self._print_system(f"Share error: {e}")
+            return True
 
-        elif msg == "/clear":
+        if cmd == "me":
+            if not arg:
+                self._print_system("Usage: /me <action>")
+                return True
+            with self.state_lock:
+                user = self.username
+            self._send_packet("msg", f"* {user} {arg}")
+            return True
+
+        if cmd in ("clear", "c"):
             self.clear_chat()
+            return True
 
-        elif msg == "/help":
-            self._print_system("Commands: /name <nick> | /secret <code> | /who | /share <path> | /clear | /help")
+        if cmd == "purge":
+            with self.state_lock:
+                secret = self.room_secret
+            self._purge_room_history(secret)
+            self.clear_chat()
+            self._print_system("Screen cleared and room storage purged.")
+            return True
 
-        else:
+        if cmd in ("panic", "p"):
+            self.toggle_panic()
+            return True
+
+        if cmd in ("help", "?"):
+            self._print_system("Room/ID: /name (/n), /secret (/r, /j), /who (/w)")
+            self._print_system("View/Log: /history (/h [n]), /clear (/c), /purge, /me <text>")
+            self._print_system("LAN/Stealth: /share (/s <path>), /panic (/p), [Esc]")
+            return True
+
+        self._print_system(f"Unknown command '/{cmd}'. Type /help or /? for commands.")
+        return True
+
+    def on_enter(self, event):
+        if self.panic_mode:
+            return "break"
+
+        msg = self.entry.get().strip()
+        self.entry.delete(0, tk.END)
+        self.history_idx = None
+        self._tab_matches = []
+
+        if not msg:
+            return "break"
+
+        self.input_history.append(msg)
+        if len(self.input_history) > 100:
+            self.input_history.pop(0)
+
+        if not self._dispatch_command(msg):
             self._send_packet("msg", msg)
 
         return "break"
@@ -503,7 +690,6 @@ class NoteChat:
                         with share_file.open("rb") as f:
                             f.seek(pos)
                             chunk = f.read(size - pos)
-                        # Only consume complete newline-terminated lines so partial writes aren't dropped
                         last_nl = chunk.rfind(b"\n")
                         if last_nl != -1:
                             complete_part = chunk[:last_nl]
